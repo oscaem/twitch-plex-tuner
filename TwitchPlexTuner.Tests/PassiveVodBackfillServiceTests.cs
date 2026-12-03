@@ -5,6 +5,20 @@ namespace TwitchPlexTuner.Tests;
 public class PassiveVodBackfillServiceTests
 {
     [Theory]
+    [InlineData(null, null)]
+    [InlineData("", null)]
+    [InlineData("not-a-number", null)]
+    [InlineData("0", null)]
+    [InlineData("-1", null)]
+    [InlineData("1", 1)]
+    [InlineData("6", 6)]
+    [InlineData("24", 24)]
+    public void ParseBackfillIntervalHours_RequiresPositiveWholeHours(string? setting, int? expected)
+    {
+        Assert.Equal(expected, PassiveVodBackfillService.ParseBackfillIntervalHours(setting));
+    }
+
+    [Theory]
     [InlineData("matroska", "av1", 720, "recording.mkv", true)]
     [InlineData("matroska,webm", "h264", 720, "recording.mkv", true)]
     [InlineData("matroska", "h264", 1080, "recording.mkv", false)]

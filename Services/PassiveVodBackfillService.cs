@@ -9,17 +9,18 @@ namespace TwitchPlexTuner.Services;
 public sealed class PassiveVodBackfillService : BackgroundService
 {
     private static readonly string[] PreferredCodecs = ["av1", "h264"];
-    private static readonly TimeSpan SyncInterval = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan RetryDelay = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan ProcessCheckInterval = TimeSpan.FromMilliseconds(500);
-    private const int DefaultSegmentThreads = 8;
+    private const int DefaultSegmentThreads = 1;
     private const int MaxSegmentThreads = 32;
+    private const int DefaultBackfillIntervalHours = 6;
 
     private readonly TwitchService _twitchService;
     private readonly RecordingService _recordingService;
     private readonly ILogger<PassiveVodBackfillService> _logger;
     private readonly string _recordingPath;
     private readonly string _twitchOAuthToken;
+    private readonly TimeSpan _syncInterval;
     private readonly bool _repairExisting;
     private readonly int _segmentThreads;
     private readonly Dictionary<string, DateTime> _retryAfter = new(StringComparer.Ordinal);
@@ -40,6 +41,7 @@ public sealed class PassiveVodBackfillService : BackgroundService
         _twitchOAuthToken = config.Value.TwitchOAuthToken;
         _repairExisting = ParseBooleanSetting("PASSIVE_REPAIR_EXISTING", false);
         _segmentThreads = GetSegmentThreads();
+        _syncInterval = GetBackfillInterval();
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -54,8 +56,8 @@ public sealed class PassiveVodBackfillService : BackgroundService
         {
             Directory.CreateDirectory(_recordingPath);
             _logger.LogInformation(
-                "Passive VOD backfill started. Output: {Path}; repair existing: {Repair}; segment threads: {Threads}; CPU priority: low.",
-                _recordingPath, _repairExisting, _segmentThreads);
+                "Passive VOD backfill started. Output: {Path}; poll interval: {Hours} hours; repair existing: {Repair}; segment threads: {Threads}.",
+                _recordingPath, _syncInterval.TotalHours, _repairExisting, _segmentThreads);
         }
         catch (Exception ex)
         {
@@ -84,7 +86,7 @@ public sealed class PassiveVodBackfillService : BackgroundService
 
             try
             {
-                await Task.Delay(SyncInterval, stoppingToken);
+                await Task.Delay(_syncInterval, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -361,7 +363,7 @@ public sealed class PassiveVodBackfillService : BackgroundService
 
             try
             {
-                var streamlinkPsi = CreateLowPriorityProcess("streamlink");
+                var streamlinkPsi = CreateProcess("streamlink");
                 StreamlinkArguments.AddTwitchOAuthHeader(streamlinkPsi, _twitchOAuthToken);
                 streamlinkPsi.ArgumentList.Add("--twitch-supported-codecs=" + codec);
                 streamlinkPsi.ArgumentList.Add("--stream-segment-threads");
@@ -395,7 +397,7 @@ public sealed class PassiveVodBackfillService : BackgroundService
                     return DownloadResult.AbortedForLiveRecording;
                 }
 
-                var remuxPsi = CreateLowPriorityProcess("ffmpeg");
+                var remuxPsi = CreateProcess("ffmpeg");
                 AddArguments(remuxPsi,
                     "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
                     "-i", downloadPath,
@@ -519,7 +521,7 @@ public sealed class PassiveVodBackfillService : BackgroundService
         if (!File.Exists(path))
             return null;
 
-        var psi = CreateLowPriorityProcess("ffprobe");
+        var psi = CreateProcess("ffprobe");
         AddArguments(psi, "-v", "error", "-show_format", "-show_streams", "-of", "json", path);
         var result = await RunProcessAsync(psi, ct);
         if (result == null)
@@ -627,18 +629,16 @@ public sealed class PassiveVodBackfillService : BackgroundService
         return sanitized;
     }
 
-    private static ProcessStartInfo CreateLowPriorityProcess(string executable)
+    private static ProcessStartInfo CreateProcess(string executable)
     {
-        var psi = new ProcessStartInfo
+        return new ProcessStartInfo
         {
-            FileName = "nice",
+            FileName = executable,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
             CreateNoWindow = true
         };
-        AddArguments(psi, "-n", "10", executable);
-        return psi;
     }
 
     private static void AddArguments(ProcessStartInfo psi, params string[] arguments)
@@ -677,6 +677,32 @@ public sealed class PassiveVodBackfillService : BackgroundService
             "Invalid PASSIVE_DOWNLOAD_SEGMENT_THREADS value '{Value}'. Using default {Default} (allowed range: 1-{Maximum}).",
             setting, DefaultSegmentThreads, MaxSegmentThreads);
         return DefaultSegmentThreads;
+    }
+
+    private TimeSpan GetBackfillInterval()
+    {
+        var setting = Environment.GetEnvironmentVariable("PASSIVE_BACKFILL_INTERVAL_HOURS");
+        if (string.IsNullOrWhiteSpace(setting))
+            return TimeSpan.FromHours(DefaultBackfillIntervalHours);
+
+        var hours = ParseBackfillIntervalHours(setting);
+        if (hours.HasValue)
+            return TimeSpan.FromHours(hours.Value);
+
+        _logger.LogWarning(
+            "Invalid PASSIVE_BACKFILL_INTERVAL_HOURS value '{Value}'. Using default {Default} hours (allowed range: 1 or greater).",
+            setting, DefaultBackfillIntervalHours);
+        return TimeSpan.FromHours(DefaultBackfillIntervalHours);
+    }
+
+    internal static int? ParseBackfillIntervalHours(string? setting)
+    {
+        if (string.IsNullOrWhiteSpace(setting))
+            return null;
+
+        return int.TryParse(setting, out var hours) && hours >= 1
+            ? hours
+            : null;
     }
 
     private bool ParseBooleanSetting(string settingName, bool defaultValue)

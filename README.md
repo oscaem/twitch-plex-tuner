@@ -51,12 +51,10 @@ passive_record:
     retention_days: 0 # No group; keeps this streamer's recordings indefinitely
 ```
 
-**`.env`** (create this file):
+Copy `example.env` to `.env` and set your Twitch credentials, host addresses, Jellyfin API key, and host recordings path. Docker Compose reads `.env` for the variable substitutions in `example.compose.yaml`.
+
 ```bash
-CLIENT_ID=your_twitch_client_id
-CLIENT_SECRET=your_twitch_client_secret
-SUBSCRIPTIONS_PATH=./subscriptions.yaml
-RECORDING_PATH=/recordings          # Use the container path here!
+cp example.env .env
 ```
 
 > [!CAUTION]
@@ -64,23 +62,10 @@ RECORDING_PATH=/recordings          # Use the container path here!
 
 ### 2. Create `compose.yaml`
 
-```yaml
-services:
-  tpt:
-    image: ghcr.io/oscaem/twitch-plex-tuner:main
-    container_name: twitch-plex-tuner
-    restart: always
-    environment:
-      - CLIENT_ID=${CLIENT_ID}
-      - CLIENT_SECRET=${CLIENT_SECRET}
-      - BASE_URL=http://twitch-plex-tuner:5000
-      - STREAM_QUALITY=1080p60,1080p,720p60,720p,best
-      - RECORDING_PATH=/recordings  # Set to enable recording
-    volumes:
-      - ./subscriptions.yaml:/config/subscriptions.yaml:ro
-      - ${RECORDING_PATH}:/recordings
-    ports:
-      - "5200:5000"
+Copy the included example and edit its host-specific URLs and volume paths:
+
+```bash
+cp example.compose.yaml compose.yaml
 
   threadfin:
     image: fyb3roptik/threadfin:latest
@@ -186,9 +171,9 @@ passive_record:
 
 Passive recording only downloads Twitch archive VODs; it never captures the live channel and does not change tuner playback or regular live recordings. Unlike the tuner and live recorder, it does not use `STREAM_QUALITY`: it downloads one VOD at a time, requesting 720p and trying AV1 before H.264. Twitch may not offer either codec or an exact 720p rendition for every VOD; a file is only accepted if `ffprobe` confirms an AV1/H.264 720p video stream in a Matroska container. Streamlink downloads the selected source and FFmpeg remuxes it with stream copy (no video/audio re-encoding) to `.mkv`. Final files use a filesystem-safe `{name} - {date} - {title} [{video-id}].mkv` filename. AV1 selection uses Streamlink's Twitch `--twitch-supported-codecs` option, available in Streamlink 8 or later.
 
-The worker lowers the scheduling priority of Streamlink and FFmpeg with `nice`; this is a best-effort CPU priority, not a hard CPU quota. The VOD remux is stream-copy-only to keep CPU use low. If a priority live recording starts during a VOD download or remux, the worker aborts the VOD, deletes its temporary files, and does not archive its ID. It waits for the next backfill check before trying again. `PASSIVE_DOWNLOAD_SEGMENT_THREADS` controls concurrent segment requests for that one download (default `8`, allowed range `1-32`); it is not a CPU-core limit.
+Passive backfill does not lower Streamlink or FFmpeg process priority. It downloads one VOD at a time, and `PASSIVE_DOWNLOAD_SEGMENT_THREADS` controls concurrent segment requests for that download (default `1`, allowed range `1-32`). If a priority live recording starts during a VOD download or remux, the worker aborts the VOD, deletes its temporary files, and does not archive its ID. It waits for the next backfill check before trying again. The VOD remux uses stream copy without re-encoding.
 
-Passive entries are checked in rotating order, and failed VODs are temporarily skipped for five minutes so they do not prevent other subscriptions from being backfilled. Completed files are saved directly under `{RECORDING_PATH}/{name}/...`; when `group` is set, they are saved under `{RECORDING_PATH}/{group}/{name}/...`. A `.twitch-vod-archive.txt` file in each streamer's directory stores completed Twitch VOD IDs. IDs remain archived even if you delete a recording, so that VOD is not downloaded again. Interrupted downloads are not archived and can be retried after restart. Set `retention_days` on an entry to override global retention for that passive streamer; `0` means never delete that streamer's recordings. Twitch API credentials and `RECORDING_PATH` are required.
+Passive entries are checked in rotating order every `PASSIVE_BACKFILL_INTERVAL_HOURS` (default `6`) and failed VODs are temporarily skipped for five minutes so they do not prevent other subscriptions from being backfilled. The worker performs each sync serially, so a sync already in progress is never restarted or overlapped by another timer; it finishes first, then waits for the next interval. Completed files are saved directly under `{RECORDING_PATH}/{name}/...`; when `group` is set, they are saved under `{RECORDING_PATH}/{group}/{name}/...`. A `.twitch-vod-archive.txt` file in each streamer's directory stores completed Twitch VOD IDs. IDs remain archived even if you delete a recording, so that VOD is not downloaded again. Interrupted downloads are not archived and can be retried after restart. Set `retention_days` on an entry to override global retention for that passive streamer; `0` means never delete that streamer's recordings. Twitch API credentials and `RECORDING_PATH` are required.
 
 Set `PASSIVE_REPAIR_EXISTING=true` to reconcile existing passive VOD files before starting new downloads. For each VOD Twitch still lists, the worker probes files whose names end in `[video-id]` and checks the archive list. A verified 720p AV1/H.264 MKV is kept and renamed to the canonical filename if needed. If no valid file exists, files for that available VOD are removed and its archive ID is cleared so it can be downloaded again. Entries for VODs Twitch no longer lists are left untouched, including their original file and archive ID. The repair pass must successfully query every passive entry before new downloads begin. The option defaults to `false`.
 
@@ -202,7 +187,8 @@ Set `PASSIVE_REPAIR_EXISTING=true` to reconcile existing passive VOD files befor
 | `CLIENT_SECRET` | required | Twitch API Client Secret |
 | `BASE_URL` | `http://localhost:5000` | Public URL for M3U/XMLTV |
 | `STREAM_QUALITY` | `1080p60,1080p,720p60,720p,best` | Quality preference |
-| `PASSIVE_DOWNLOAD_SEGMENT_THREADS` | `8` | Concurrent Streamlink segment downloads for passive VODs (1-32) |
+| `PASSIVE_DOWNLOAD_SEGMENT_THREADS` | `1` | Concurrent Streamlink segment downloads for passive VODs (1-32) |
+| `PASSIVE_BACKFILL_INTERVAL_HOURS` | `6` | Interval between passive VOD backfill syncs (1 or greater) |
 | `PASSIVE_REPAIR_EXISTING` | `false` | Before new backfill downloads, replace unsuitable files only for VODs Twitch still lists |
 | `TWITCH_OAUTH_TOKEN` | *(empty)* | Optional Twitch website auth token for Streamlink. Useful when the account has Twitch Turbo or a channel subscription that Twitch honors for ad-free playback. Keep this secret. |
 | `RECORDING_PATH` | *(disabled)* | Internal container path to save recordings (e.g. `/recordings`) |
