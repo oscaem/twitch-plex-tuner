@@ -26,6 +26,7 @@ builder.Services.AddSingleton<TunerService>();
 builder.Services.AddSingleton<JellyfinService>();
 builder.Services.AddSingleton<RecordingService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<RecordingService>());
+builder.Services.AddHostedService<PassiveVodBackfillService>();
 builder.Services.AddHostedService<TwitchUpdateService>();
 builder.Services.AddHttpClient();
 builder.Services.AddControllers()

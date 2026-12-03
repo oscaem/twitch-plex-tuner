@@ -18,15 +18,11 @@ namespace TwitchPlexTuner.Services;
 /// </summary>
 public class RecordingService : BackgroundService
 {
-    private const int DefaultPassiveDownloadSegmentThreads = 8;
-    private const int MaxPassiveDownloadSegmentThreads = 32;
-
     private readonly TwitchService _twitchService;
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILogger<RecordingService> _logger;
     private readonly string _recordingPath;
     private readonly int _retentionDays;
-    private readonly int _passiveDownloadSegmentThreads;
     private readonly string _twitchOAuthToken;
     
     // Signal from TwitchUpdateService that fresh channel data is available
@@ -34,9 +30,6 @@ public class RecordingService : BackgroundService
     
     // Track active recordings to avoid duplicates
     private readonly ConcurrentDictionary<string, RecordingInfo> _activeRecordings = new();
-    private readonly Dictionary<string, DateTime> _passiveRetryAfter = new(StringComparer.Ordinal);
-    private PassiveRecordingInfo? _activePassiveRecording;
-    private int _nextPassiveEntryIndex;
     
     public RecordingService(TwitchService twitchService, ILogger<RecordingService> logger, IHttpClientFactory httpClientFactory, IOptions<TwitchConfig> config)
     {
@@ -44,7 +37,6 @@ public class RecordingService : BackgroundService
         _logger = logger;
         _httpClientFactory = httpClientFactory;
         _twitchOAuthToken = config.Value.TwitchOAuthToken;
-        _passiveDownloadSegmentThreads = GetPassiveDownloadSegmentThreads();
         
         var envPath = Environment.GetEnvironmentVariable("RECORDING_PATH");
         var defaultContainerPath = "/recordings";
@@ -90,11 +82,6 @@ public class RecordingService : BackgroundService
     public void NotifyChannelsUpdated()
     {
         _logger.LogDebug("Recording service received channel update notification");
-        if (_activePassiveRecording is { } active && !active.Process.HasExited)
-        {
-            _logger.LogInformation("Passive VOD download is still in progress for {Name}/{VideoId}.",
-                active.Name, active.VideoId);
-        }
         _updateSignal.Set();
     }
 
@@ -139,7 +126,7 @@ public class RecordingService : BackgroundService
                     lastCleanup = DateTime.UtcNow;
                 }
 
-                await SyncRecordingsAsync(stoppingToken);
+                await SyncRecordingsAsync();
             }
             catch (OperationCanceledException)
             {
@@ -160,11 +147,10 @@ public class RecordingService : BackgroundService
         {
             StopRecording(kvp.Key, "service shutdown");
         }
-        StopPassiveRecording("service shutdown");
         _logger.LogInformation("Recording service stopped.");
     }
 
-    private async Task SyncRecordingsAsync(CancellationToken ct)
+    private Task SyncRecordingsAsync()
     {
         var channels = _twitchService.GetChannels();
         var recordableChannels = channels.Where(c => c.IsLive && c.RecordEnabled).ToList();
@@ -234,241 +220,8 @@ public class RecordingService : BackgroundService
             _logger.LogInformation("📹 Active recordings: {Recordings}", string.Join(" | ", summary));
         }
 
-        await SyncPassiveRecordingsAsync(ct);
+        return Task.CompletedTask;
     }
-
-    private async Task SyncPassiveRecordingsAsync(CancellationToken ct)
-    {
-        CompletePassiveRecordingIfExited();
-        if (_activePassiveRecording != null)
-        {
-            if (HasRunningMainRecording())
-                StopPassiveRecording("main-channel recording takes priority");
-            return;
-        }
-
-        if (HasRunningMainRecording())
-        {
-            _logger.LogDebug("Passive VOD downloads are paused while a main-channel recording is active.");
-            return;
-        }
-
-        var entries = _twitchService.GetPassiveRecordEntries();
-        if (entries.Count == 0)
-            return;
-
-        var startIndex = _nextPassiveEntryIndex % entries.Count;
-        _nextPassiveEntryIndex = (startIndex + 1) % entries.Count;
-        for (var offset = 0; offset < entries.Count; offset++)
-        {
-            var entry = entries[(startIndex + offset) % entries.Count];
-            ct.ThrowIfCancellationRequested();
-            List<TwitchVideo> videos;
-            try
-            {
-                videos = await _twitchService.GetAvailableVideosAsync(entry.Login, ct);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                _logger.LogWarning(ex, "Unable to check recent Twitch VODs for passive recording entry {Name}", entry.Name);
-                continue;
-            }
-
-            foreach (var video in videos.OrderByDescending(video => video.CreatedAt))
-            {
-                var retryKey = $"{entry.Login}/{video.Id}";
-                if (_passiveRetryAfter.TryGetValue(retryKey, out var retryAt))
-                {
-                    if (retryAt > DateTime.UtcNow)
-                        continue;
-                    _passiveRetryAfter.Remove(retryKey);
-                }
-
-                var outputPath = GetPassiveRecordingPath(entry, video);
-                var archivePath = PassiveVodArchive.GetPath(Path.GetDirectoryName(outputPath)!);
-                HashSet<string> archivedIds;
-                try
-                {
-                    archivedIds = PassiveVodArchive.ReadIds(archivePath);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogError(ex, "Unable to read passive VOD archive for {Name}; skipping this streamer to avoid duplicate downloads.",
-                        entry.Name);
-                    break;
-                }
-
-                if (archivedIds.Contains(video.Id))
-                    continue;
-
-                if (File.Exists(outputPath))
-                {
-                    try
-                    {
-                        PassiveVodArchive.AppendId(archivePath, video.Id);
-                        _logger.LogInformation("Added existing VOD {VideoId} to passive archive for {Name}", video.Id, entry.Name);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogError(ex, "Unable to persist VOD {VideoId} in passive archive for {Name}", video.Id, entry.Name);
-                        break;
-                    }
-                    continue;
-                }
-                if (File.Exists(outputPath + ".partial"))
-                {
-                    _logger.LogDebug("Removing incomplete passive VOD download before retry: {Path}", outputPath + ".partial");
-                    File.Delete(outputPath + ".partial");
-                }
-
-                if (StartPassiveRecording(entry, video, outputPath, archivePath))
-                    return;
-                _passiveRetryAfter[retryKey] = DateTime.UtcNow.AddMinutes(5);
-            }
-        }
-    }
-
-    private string GetPassiveRecordingPath(PassiveRecordEntry entry, TwitchVideo video)
-    {
-        var streamerDirectory = string.IsNullOrWhiteSpace(entry.Group)
-            ? Path.Combine(_recordingPath, SanitizeFilename(entry.Name))
-            : Path.Combine(_recordingPath, SanitizeFilename(entry.Group), SanitizeFilename(entry.Name));
-        Directory.CreateDirectory(streamerDirectory);
-
-        var title = SanitizeFilename(video.Title);
-        if (title.Length > 80) title = title[..80];
-        var fileName = $"{entry.Name} - {video.CreatedAt.ToLocalTime():yyyy-MM-dd_HH-mm} - {title} [{video.Id}].ts";
-        return Path.Combine(streamerDirectory, SanitizeFilename(fileName));
-    }
-
-    private bool StartPassiveRecording(PassiveRecordEntry entry, TwitchVideo video, string outputPath, string archivePath)
-    {
-        try
-        {
-            var partialPath = outputPath + ".partial";
-            var quality = Environment.GetEnvironmentVariable("STREAM_QUALITY") ?? "best";
-            var psi = new ProcessStartInfo
-            {
-                FileName = "streamlink",
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-            StreamlinkArguments.AddTwitchOAuthHeader(psi, _twitchOAuthToken);
-            psi.ArgumentList.Add("--stream-segment-threads");
-            psi.ArgumentList.Add(_passiveDownloadSegmentThreads.ToString());
-            psi.ArgumentList.Add("--output");
-            psi.ArgumentList.Add(partialPath);
-            psi.ArgumentList.Add(video.Url);
-            psi.ArgumentList.Add(quality);
-
-            var process = new Process { StartInfo = psi };
-            if (!process.Start())
-            {
-                _logger.LogError("Failed to start passive recording for {Name} VOD {VideoId}", entry.Name, video.Id);
-                return false;
-            }
-
-            _activePassiveRecording = new PassiveRecordingInfo(process, partialPath, outputPath, archivePath, entry.Name, entry.Login, video.Id);
-            _logger.LogDebug("Started passive VOD download for {Name}: {Title} ({VideoId}); output: {Path}; quality: {Quality}; segment threads: {Threads}",
-                entry.Name, video.Title, video.Id, outputPath, quality, _passiveDownloadSegmentThreads);
-
-            _ = DrainProcessOutputAsync(process, entry.Name, video.Id);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to start passive recording for {Name} VOD {VideoId}", entry.Name, video.Id);
-            return false;
-        }
-    }
-
-    private async Task DrainProcessOutputAsync(Process process, string name, string videoId)
-    {
-        try
-        {
-            var stderrTask = Task.Run(async () =>
-            {
-                string? line;
-                while ((line = await process.StandardError.ReadLineAsync()) != null)
-                    if (!string.IsNullOrWhiteSpace(line))
-                        _logger.LogDebug("[Passive {Name}/{VideoId}] {Line}", name, videoId, line.Trim());
-            });
-            var stdoutTask = Task.Run(async () =>
-            {
-                while (await process.StandardOutput.ReadLineAsync() != null) { }
-            });
-            await Task.WhenAll(stderrTask, stdoutTask);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug(ex, "Error reading streamlink output for passive VOD {VideoId}", videoId);
-        }
-    }
-
-    private void CompletePassiveRecordingIfExited()
-    {
-        var active = _activePassiveRecording;
-        if (active == null || !active.Process.HasExited)
-            return;
-
-        _activePassiveRecording = null;
-        try
-        {
-            if (active.Process.ExitCode == 0 && File.Exists(active.PartialPath))
-            {
-                File.Move(active.PartialPath, active.OutputPath, overwrite: true);
-                PassiveVodArchive.AppendId(active.ArchivePath, active.VideoId);
-                _logger.LogInformation("Completed and archived Twitch VOD ID {VideoId} for {Name}: {Path}",
-                    active.VideoId, active.Name, active.OutputPath);
-            }
-            else
-            {
-                _logger.LogWarning("Passive VOD backfill for {Name}/{VideoId} failed with exit code {ExitCode}",
-                    active.Name, active.VideoId, active.Process.ExitCode);
-                _passiveRetryAfter[$"{active.Login}/{active.VideoId}"] = DateTime.UtcNow.AddMinutes(5);
-                if (File.Exists(active.PartialPath))
-                    File.Delete(active.PartialPath);
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to finalize passive VOD backfill for {Name}/{VideoId}", active.Name, active.VideoId);
-        }
-        finally
-        {
-            active.Process.Dispose();
-        }
-    }
-
-    private void StopPassiveRecording(string reason)
-    {
-        var active = _activePassiveRecording;
-        _activePassiveRecording = null;
-        if (active == null)
-            return;
-
-        try
-        {
-            if (!active.Process.HasExited)
-            {
-                _logger.LogInformation("Stopping passive VOD backfill {VideoId}: {Reason}", active.VideoId, reason);
-                active.Process.Kill(true);
-                active.Process.WaitForExit();
-            }
-            active.Process.Dispose();
-            if (File.Exists(active.PartialPath))
-                File.Delete(active.PartialPath);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Error stopping passive VOD backfill {VideoId}", active.VideoId);
-        }
-    }
-
-    private bool HasRunningMainRecording() =>
-        _activeRecordings.Values.Any(recording => !recording.Process.HasExited);
 
     private void StartRecording(ChannelInfo channel)
     {
@@ -767,34 +520,13 @@ public class RecordingService : BackgroundService
         return string.Join("", filename.Select(c => invalid.Contains(c) ? '_' : c));
     }
 
-    private int GetPassiveDownloadSegmentThreads()
-    {
-        var setting = Environment.GetEnvironmentVariable("PASSIVE_DOWNLOAD_SEGMENT_THREADS");
-        if (string.IsNullOrWhiteSpace(setting))
-            return DefaultPassiveDownloadSegmentThreads;
-
-        if (int.TryParse(setting, out var threads) && threads is >= 1 and <= MaxPassiveDownloadSegmentThreads)
-            return threads;
-
-        _logger.LogWarning(
-            "Invalid PASSIVE_DOWNLOAD_SEGMENT_THREADS value '{Value}'. Using default of {Default} (allowed range: 1-{Maximum}).",
-            setting, DefaultPassiveDownloadSegmentThreads, MaxPassiveDownloadSegmentThreads);
-        return DefaultPassiveDownloadSegmentThreads;
-    }
-
     /// <summary>Check if a channel is currently being recorded.</summary>
     public bool IsRecording(string login) => _activeRecordings.ContainsKey(login);
 
     /// <summary>Get count of active recordings.</summary>
     public int ActiveRecordingCount => _activeRecordings.Count;
 
+    public bool HasActiveLiveRecording => _activeRecordings.Values.Any(recording => !recording.Process.HasExited);
+
     private record RecordingInfo(Process Process, string OutputPath, DateTime StartedAt, string StreamTitle);
-    private record PassiveRecordingInfo(
-        Process Process,
-        string PartialPath,
-        string OutputPath,
-        string ArchivePath,
-        string Name,
-        string Login,
-        string VideoId);
 }

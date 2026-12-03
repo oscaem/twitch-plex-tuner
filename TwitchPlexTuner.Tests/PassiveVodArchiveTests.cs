@@ -25,4 +25,26 @@ public class PassiveVodArchiveTests
             Directory.Delete(directory, recursive: true);
         }
     }
+
+    [Fact]
+    public void RemoveId_UpdatesArchiveWithoutRemovingOtherIds()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var archivePath = PassiveVodArchive.GetPath(directory);
+            PassiveVodArchive.WriteIds(archivePath, ["vod-123", "vod-456"]);
+
+            Assert.True(PassiveVodArchive.RemoveId(archivePath, "vod-123"));
+            Assert.False(PassiveVodArchive.RemoveId(archivePath, "missing"));
+            var remainingIds = PassiveVodArchive.ReadIds(archivePath);
+            Assert.Single(remainingIds);
+            Assert.Contains("vod-456", remainingIds);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
 }
