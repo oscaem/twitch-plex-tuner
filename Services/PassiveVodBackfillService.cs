@@ -19,6 +19,7 @@ public sealed class PassiveVodBackfillService : BackgroundService
     private readonly ILogger<PassiveVodBackfillService> _logger;
     private readonly string _recordingPath;
     private readonly string _twitchOAuthToken;
+    private readonly string _streamQuality;
     private readonly TimeSpan _syncInterval;
     private readonly int _segmentThreads;
     private readonly Dictionary<string, DateTime> _retryAfter = new(StringComparer.Ordinal);
@@ -36,6 +37,8 @@ public sealed class PassiveVodBackfillService : BackgroundService
         _logger = logger;
         _recordingPath = ResolveRecordingPath();
         _twitchOAuthToken = config.Value.TwitchOAuthToken;
+        _streamQuality = Environment.GetEnvironmentVariable("STREAM_QUALITY")
+            ?? "1080p60,1080p,720p60,720p,best";
         _segmentThreads = GetSegmentThreads();
         _syncInterval = GetBackfillInterval();
     }
@@ -246,9 +249,11 @@ public sealed class PassiveVodBackfillService : BackgroundService
             streamlinkPsi.ArgumentList.Add("--output");
             streamlinkPsi.ArgumentList.Add(downloadPath);
             streamlinkPsi.ArgumentList.Add(video.Url);
-            streamlinkPsi.ArgumentList.Add("720p");
+            streamlinkPsi.ArgumentList.Add(_streamQuality);
 
-            _logger.LogInformation("Downloading passive VOD {VideoId} for {Name} at 720p.", video.Id, entry.Name);
+            _logger.LogInformation(
+                "Downloading passive VOD {VideoId} for {Name} using quality preference {Quality}.",
+                video.Id, entry.Name, _streamQuality);
             var downloadResult = await RunProcessAsync(streamlinkPsi, ct);
             if (downloadResult == null)
             {

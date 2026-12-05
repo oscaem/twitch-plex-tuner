@@ -9,7 +9,7 @@ services:
       - BASE_URL=${JELLYFIN_URL}:${DEFAULT_PORT}
       - SUBSCRIPTIONS_PATH=/config/subscriptions.yaml
 
-      # Tuner/live playback settings; passive VOD downloads use their own 720p selection.
+      # Tuner and passive VOD use this Streamlink quality preference list.
       - STREAM_QUALITY=720p,720p60,1080p,1080p60,best
       - STREAM_ENGINE=yt-dlp # Change to streamlink if you have playback issues
       - GUIDE_UPDATE_MINUTES=5 # How often to check for live channels
