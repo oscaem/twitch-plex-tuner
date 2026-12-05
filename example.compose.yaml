@@ -7,7 +7,7 @@ services:
       - CLIENT_ID=${CLIENT_ID}
       - CLIENT_SECRET=${CLIENT_SECRET}
       - BASE_URL=${JELLYFIN_URL}:${DEFAULT_PORT}
-      - SUBSCRIPTIONS_PATH=./subscriptions.yaml
+      - SUBSCRIPTIONS_PATH=/config/subscriptions.yaml
 
       # Tuner/live playback settings; passive VOD backfill has its own 720p codec policy.
       - STREAM_QUALITY=720p,720p60,1080p,1080p60,best

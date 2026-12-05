@@ -59,3 +59,7 @@ nunit-*.xml
 .DS_Store
 .DS_Store
 .DS_Store
+
+*.ts
+*.mkv
+*.mp4
