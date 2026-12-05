@@ -9,7 +9,7 @@ services:
       - BASE_URL=${JELLYFIN_URL}:${DEFAULT_PORT}
       - SUBSCRIPTIONS_PATH=/config/subscriptions.yaml
 
-      # Tuner/live playback settings; passive VOD backfill has its own 720p codec policy.
+      # Tuner/live playback settings; passive VOD downloads use their own 720p selection.
       - STREAM_QUALITY=720p,720p60,1080p,1080p60,best
       - STREAM_ENGINE=yt-dlp # Change to streamlink if you have playback issues
       - GUIDE_UPDATE_MINUTES=5 # How often to check for live channels
@@ -20,7 +20,6 @@ services:
 
       # Passive VOD backfill settings.
       - PASSIVE_BACKFILL_INTERVAL_HOURS=6
-      - PASSIVE_REPAIR_EXISTING=true
       - PASSIVE_DOWNLOAD_SEGMENT_THREADS=1
 
       # Optional Jellyfin guide refresh integration.

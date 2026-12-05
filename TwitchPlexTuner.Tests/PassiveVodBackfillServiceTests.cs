@@ -19,31 +19,29 @@ public class PassiveVodBackfillServiceTests
     }
 
     [Theory]
-    [InlineData("matroska", "av1", 720, "recording.mkv", true)]
-    [InlineData("matroska,webm", "h264", 720, "recording.mkv", true)]
-    [InlineData("matroska", "h264", 1080, "recording.mkv", false)]
-    [InlineData("matroska", "hevc", 720, "recording.mkv", false)]
-    [InlineData("mov,mp4,m4a,3gp,3g2,mj2", "av1", 720, "recording.mkv", false)]
-    [InlineData("matroska", "av1", 720, "recording.ts", false)]
-    public void IsDesiredMedia_RequiresVerifiedMatroskaAv1OrH264At720p(
+    [InlineData("matroska,webm", "", ".mkv")]
+    [InlineData("webm", "", ".webm")]
+    [InlineData("mpegts", "", ".ts")]
+    [InlineData("mov,mp4,m4a,3gp,3g2,mj2", "mp42", ".mp4")]
+    [InlineData("mov,mp4,m4a,3gp,3g2,mj2", "isom", ".mp4")]
+    [InlineData("mov,mp4,m4a,3gp,3g2,mj2", "", ".mp4")]
+    [InlineData("mov,mp4,m4a,3gp,3g2,mj2", "qt  ", null)]
+    [InlineData("mov", "", null)]
+    [InlineData("rm", "", null)]
+    public void GetDirectContainerExtension_PreservesCommonFormatsAndRemuxesLegacyFormats(
         string formatName,
-        string videoCodec,
-        int height,
-        string path,
-        bool expected)
+        string majorBrand,
+        string? expected)
     {
-        var media = new PassiveVodBackfillService.MediaInfo(formatName, videoCodec, height);
+        var container = new PassiveVodBackfillService.ContainerInfo(formatName, majorBrand);
 
-        Assert.Equal(expected, PassiveVodBackfillService.IsDesiredMedia(media, path));
+        Assert.Equal(expected, PassiveVodBackfillService.GetDirectContainerExtension(container));
     }
 
     [Fact]
-    public void MatroskaFileWithWrongExtension_HasValidContentPropertiesForRepairRename()
+    public void GetDirectContainerExtension_UnknownContainerRequiresRemux()
     {
-        var media = new PassiveVodBackfillService.MediaInfo("matroska,webm", "av1", 720);
-
-        Assert.True(PassiveVodBackfillService.HasDesiredMediaProperties(media));
-        Assert.False(PassiveVodBackfillService.IsDesiredMedia(media, "recording.mov"));
+        Assert.Null(PassiveVodBackfillService.GetDirectContainerExtension(null));
     }
 
     [Theory]

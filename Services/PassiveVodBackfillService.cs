@@ -8,7 +8,6 @@ namespace TwitchPlexTuner.Services;
 
 public sealed class PassiveVodBackfillService : BackgroundService
 {
-    private static readonly string[] PreferredCodecs = ["av1", "h264"];
     private static readonly TimeSpan RetryDelay = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan ProcessCheckInterval = TimeSpan.FromMilliseconds(500);
     private const int DefaultSegmentThreads = 1;
@@ -21,11 +20,9 @@ public sealed class PassiveVodBackfillService : BackgroundService
     private readonly string _recordingPath;
     private readonly string _twitchOAuthToken;
     private readonly TimeSpan _syncInterval;
-    private readonly bool _repairExisting;
     private readonly int _segmentThreads;
     private readonly Dictionary<string, DateTime> _retryAfter = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _startAfterVideoByEntry = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _repairedEntries = new(StringComparer.Ordinal);
     private int _nextEntryIndex;
 
     public PassiveVodBackfillService(
@@ -39,7 +36,6 @@ public sealed class PassiveVodBackfillService : BackgroundService
         _logger = logger;
         _recordingPath = ResolveRecordingPath();
         _twitchOAuthToken = config.Value.TwitchOAuthToken;
-        _repairExisting = ParseBooleanSetting("PASSIVE_REPAIR_EXISTING", false);
         _segmentThreads = GetSegmentThreads();
         _syncInterval = GetBackfillInterval();
     }
@@ -56,8 +52,8 @@ public sealed class PassiveVodBackfillService : BackgroundService
         {
             Directory.CreateDirectory(_recordingPath);
             _logger.LogInformation(
-                "Passive VOD backfill started. Output: {Path}; poll interval: {Hours} hours; repair existing: {Repair}; segment threads: {Threads}.",
-                _recordingPath, _syncInterval.TotalHours, _repairExisting, _segmentThreads);
+                "Passive VOD backfill started. Output: {Path}; poll interval: {Hours} hours; segment threads: {Threads}.",
+                _recordingPath, _syncInterval.TotalHours, _segmentThreads);
         }
         catch (Exception ex)
         {
@@ -107,42 +103,6 @@ public sealed class PassiveVodBackfillService : BackgroundService
             return;
         }
 
-        var videosByEntry = new Dictionary<string, List<TwitchVideo>>(StringComparer.Ordinal);
-        if (_repairExisting)
-        {
-            foreach (var entry in entries)
-            {
-                var entryKey = GetEntryKey(entry);
-                if (_repairedEntries.Contains(entryKey))
-                    continue;
-
-                try
-                {
-                    var videos = await _twitchService.GetAvailableVideosAsync(entry.Login, ct);
-                    await RepairExistingFilesAsync(entry, videos, ct);
-                    _repairedEntries.Add(entryKey);
-                    videosByEntry[entryKey] = videos;
-                }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-                catch (PriorityLiveRecordingException)
-                {
-                    return;
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogError(ex,
-                        "Could not complete existing VOD repair for {Name}; new VOD downloads remain paused until this check succeeds.",
-                        entry.Name);
-                }
-            }
-
-            if (entries.Any(entry => !_repairedEntries.Contains(GetEntryKey(entry))))
-                return;
-        }
-
         var startIndex = _nextEntryIndex % entries.Count;
         _nextEntryIndex = (startIndex + 1) % entries.Count;
         for (var offset = 0; offset < entries.Count; offset++)
@@ -151,14 +111,10 @@ public sealed class PassiveVodBackfillService : BackgroundService
                 return;
 
             var entry = entries[(startIndex + offset) % entries.Count];
-            var entryKey = GetEntryKey(entry);
             List<TwitchVideo> videos;
             try
             {
-                if (videosByEntry.TryGetValue(entryKey, out var cachedVideos))
-                    videos = cachedVideos;
-                else
-                    videos = await _twitchService.GetAvailableVideosAsync(entry.Login, ct);
+                videos = await _twitchService.GetAvailableVideosAsync(entry.Login, ct);
             }
             catch (OperationCanceledException)
             {
@@ -188,6 +144,7 @@ public sealed class PassiveVodBackfillService : BackgroundService
 
             var orderedVideos = videos.OrderByDescending(video => video.CreatedAt).ToList();
             var videoStartIndex = 0;
+            var entryKey = GetEntryKey(entry);
             if (_startAfterVideoByEntry.TryGetValue(entryKey, out var previousVideoId))
             {
                 var previousIndex = orderedVideos.FindIndex(video => video.Id == previousVideoId);
@@ -213,41 +170,38 @@ public sealed class PassiveVodBackfillService : BackgroundService
                 if (archivedIds.Contains(video.Id))
                     continue;
 
-                var outputPath = GetOutputPath(entry, video);
-                if (File.Exists(outputPath))
-                {
-                    var existingMedia = await ProbeMediaAsync(outputPath, ct);
-                    if (IsDesiredMedia(existingMedia, outputPath))
-                    {
-                        try
-                        {
-                            PassiveVodArchive.AppendId(archivePath, video.Id);
-                            _logger.LogInformation("Archived existing valid VOD {VideoId} for {Name}: {Path}",
-                                video.Id, entry.Name, outputPath);
-                        }
-                        catch (Exception ex)
-                        {
-                            _logger.LogError(ex, "Unable to archive existing VOD {VideoId} for {Name}.", video.Id, entry.Name);
-                        }
-                    }
-                    else
-                    {
-                        _logger.LogWarning(
-                            "Existing VOD file for {Name}/{VideoId} is not a verified 720p AV1/H.264 MKV. It is being left untouched; enable PASSIVE_REPAIR_EXISTING to replace it.",
-                            entry.Name, video.Id);
-                    }
-                    continue;
-                }
-
-                var result = await DownloadAndFinalizeAsync(entry, video, outputPath, ct);
-                if (result == DownloadResult.Completed)
+                var existingFiles = FindFilesForVideo(streamerDirectory, video.Id);
+                if (existingFiles.Count > 0)
                 {
                     try
                     {
                         PassiveVodArchive.AppendId(archivePath, video.Id);
                         archivedIds.Add(video.Id);
-                        _logger.LogInformation("Completed and archived 720p VOD {VideoId} for {Name}: {Path}",
-                            video.Id, entry.Name, outputPath);
+                        _logger.LogInformation(
+                            "Archived existing passive VOD {VideoId} for {Name} without probing or replacing it: {Path}",
+                            video.Id, entry.Name, existingFiles[0]);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(ex, "Unable to archive existing VOD {VideoId} for {Name}; leaving its files untouched.",
+                            video.Id, entry.Name);
+                    }
+                    continue;
+                }
+
+                var result = await DownloadAndFinalizeAsync(
+                    entry,
+                    video,
+                    GetOutputBasePath(entry, video),
+                    ct);
+                if (result.Status == DownloadStatus.Completed)
+                {
+                    try
+                    {
+                        PassiveVodArchive.AppendId(archivePath, video.Id);
+                        archivedIds.Add(video.Id);
+                        _logger.LogInformation("Completed and archived Twitch VOD {VideoId} for {Name}: {Path}",
+                            video.Id, entry.Name, result.OutputPath);
                     }
                     catch (Exception ex)
                     {
@@ -256,7 +210,7 @@ public sealed class PassiveVodBackfillService : BackgroundService
                     return;
                 }
 
-                if (result == DownloadResult.Failed)
+                if (result.Status == DownloadStatus.Failed)
                 {
                     _retryAfter[retryKey] = DateTime.UtcNow.Add(RetryDelay);
                     _startAfterVideoByEntry[entryKey] = video.Id;
@@ -266,137 +220,68 @@ public sealed class PassiveVodBackfillService : BackgroundService
         }
     }
 
-    private async Task RepairExistingFilesAsync(
-        PassiveRecordEntry entry,
-        IReadOnlyCollection<TwitchVideo> availableVideos,
-        CancellationToken ct)
-    {
-        var streamerDirectory = GetStreamerDirectory(entry);
-        Directory.CreateDirectory(streamerDirectory);
-        var archivePath = PassiveVodArchive.GetPath(streamerDirectory);
-        var archivedIds = PassiveVodArchive.ReadIds(archivePath);
-        var availableIds = availableVideos.Select(video => video.Id).ToHashSet(StringComparer.Ordinal);
-        var filesById = Directory.EnumerateFiles(streamerDirectory)
-            .Select(path => (Path: path, Id: GetVideoIdFromFilename(path)))
-            .Where(item => item.Id != null && availableIds.Contains(item.Id))
-            .GroupBy(item => item.Id!, StringComparer.Ordinal)
-            .ToDictionary(group => group.Key, group => group.Select(item => item.Path).ToList(), StringComparer.Ordinal);
-
-        foreach (var video in availableVideos)
-        {
-            ct.ThrowIfCancellationRequested();
-            filesById.TryGetValue(video.Id, out var files);
-            files ??= new List<string>();
-            var validFiles = new List<string>();
-            foreach (var file in files)
-            {
-                var media = await ProbeMediaAsync(file, ct);
-                if (HasDesiredMediaProperties(media))
-                    validFiles.Add(file);
-            }
-
-            var outputPath = GetOutputPath(entry, video);
-            if (validFiles.Count > 0)
-            {
-                var selectedFile = validFiles.FirstOrDefault(file =>
-                    PathsMatch(file, outputPath))
-                    ?? validFiles[0];
-                if (!PathsMatch(selectedFile, outputPath))
-                {
-                    if (File.Exists(outputPath))
-                        File.Delete(outputPath);
-                    File.Move(selectedFile, outputPath);
-                    _logger.LogInformation("Renamed verified existing VOD {VideoId} to the canonical filename: {Path}",
-                        video.Id, outputPath);
-                }
-
-                foreach (var file in files.Where(file =>
-                    !PathsMatch(file, outputPath)))
-                {
-                    if (File.Exists(file))
-                        File.Delete(file);
-                }
-
-                if (archivedIds.Add(video.Id))
-                    _logger.LogInformation("Added verified existing VOD {VideoId} to the archive for {Name}.", video.Id, entry.Name);
-            }
-            else
-            {
-                foreach (var file in files)
-                {
-                    if (File.Exists(file))
-                    {
-                        File.Delete(file);
-                        _logger.LogInformation(
-                            "Removed available but unsuitable VOD file {Path}; it will be downloaded again in the verified format.",
-                            file);
-                    }
-                }
-
-                if (archivedIds.Remove(video.Id))
-                    _logger.LogInformation("Removed VOD {VideoId} from the archive so it can be downloaded again.", video.Id);
-            }
-        }
-
-        if (availableVideos.Count > 0 || File.Exists(archivePath))
-            PassiveVodArchive.WriteIds(archivePath, archivedIds);
-    }
-
-    private async Task<DownloadResult> DownloadAndFinalizeAsync(
+    private async Task<DownloadOutcome> DownloadAndFinalizeAsync(
         PassiveRecordEntry entry,
         TwitchVideo video,
-        string outputPath,
+        string outputBasePath,
         CancellationToken ct)
     {
-        var directory = Path.GetDirectoryName(outputPath)!;
+        var directory = Path.GetDirectoryName(outputBasePath)!;
         Directory.CreateDirectory(directory);
 
-        foreach (var codec in PreferredCodecs)
+        if (_recordingService.HasActiveLiveRecording)
+            return DownloadOutcome.Aborted;
+
+        var downloadPath = outputBasePath + ".download";
+        var remuxPath = outputBasePath + ".partial.mkv";
+        DeleteIfExists(downloadPath);
+        DeleteIfExists(remuxPath);
+
+        try
         {
-            if (_recordingService.HasActiveLiveRecording)
-                return DownloadResult.AbortedForLiveRecording;
+            var streamlinkPsi = CreateProcess("streamlink");
+            StreamlinkArguments.AddTwitchOAuthHeader(streamlinkPsi, _twitchOAuthToken);
+            streamlinkPsi.ArgumentList.Add("--stream-segment-threads");
+            streamlinkPsi.ArgumentList.Add(_segmentThreads.ToString());
+            streamlinkPsi.ArgumentList.Add("--output");
+            streamlinkPsi.ArgumentList.Add(downloadPath);
+            streamlinkPsi.ArgumentList.Add(video.Url);
+            streamlinkPsi.ArgumentList.Add("720p");
 
-            var downloadPath = outputPath + $".{codec}.download";
-            var remuxPath = outputPath + ".partial.mkv";
-            DeleteIfExists(downloadPath);
-            DeleteIfExists(remuxPath);
-
-            try
+            _logger.LogInformation("Downloading passive VOD {VideoId} for {Name} at 720p.", video.Id, entry.Name);
+            var downloadResult = await RunProcessAsync(streamlinkPsi, ct);
+            if (downloadResult == null)
             {
-                var streamlinkPsi = CreateProcess("streamlink");
-                StreamlinkArguments.AddTwitchOAuthHeader(streamlinkPsi, _twitchOAuthToken);
-                streamlinkPsi.ArgumentList.Add("--twitch-supported-codecs=" + codec);
-                streamlinkPsi.ArgumentList.Add("--stream-segment-threads");
-                streamlinkPsi.ArgumentList.Add(_segmentThreads.ToString());
-                streamlinkPsi.ArgumentList.Add("--output");
-                streamlinkPsi.ArgumentList.Add(downloadPath);
-                streamlinkPsi.ArgumentList.Add(video.Url);
-                streamlinkPsi.ArgumentList.Add("720p");
+                DeleteIfExists(downloadPath);
+                return DownloadOutcome.Aborted;
+            }
+            if (downloadResult.ExitCode != 0 || !File.Exists(downloadPath))
+            {
+                _logger.LogWarning(
+                    "Streamlink failed for VOD {VideoId} (exit code {ExitCode}): {Error}",
+                    video.Id, downloadResult.ExitCode, TrimLog(downloadResult.StandardError));
+                DeleteIfExists(downloadPath);
+                return DownloadOutcome.Failed;
+            }
 
-                _logger.LogInformation(
-                    "Downloading passive VOD {VideoId} for {Name} at 720p, preferring {Codec}.",
-                    video.Id, entry.Name, codec);
-                var downloadResult = await RunProcessAsync(streamlinkPsi, ct);
-                if (downloadResult == null)
-                {
-                    DeleteIfExists(downloadPath);
-                    return DownloadResult.AbortedForLiveRecording;
-                }
-                if (downloadResult.ExitCode != 0 || !File.Exists(downloadPath))
-                {
-                    _logger.LogWarning(
-                        "Streamlink {Codec} attempt failed for VOD {VideoId} (exit code {ExitCode}): {Error}",
-                        codec, video.Id, downloadResult.ExitCode, TrimLog(downloadResult.StandardError));
-                    DeleteIfExists(downloadPath);
-                    continue;
-                }
+            if (_recordingService.HasActiveLiveRecording)
+            {
+                DeleteIfExists(downloadPath);
+                return DownloadOutcome.Aborted;
+            }
 
-                if (_recordingService.HasActiveLiveRecording)
-                {
-                    DeleteIfExists(downloadPath);
-                    return DownloadResult.AbortedForLiveRecording;
-                }
+            var sourceContainer = await ProbeContainerAsync(downloadPath, ct);
+            if (sourceContainer == null)
+            {
+                DeleteIfExists(downloadPath);
+                return DownloadOutcome.Failed;
+            }
 
+            var directExtension = GetDirectContainerExtension(sourceContainer);
+            var candidatePath = downloadPath;
+            var finalPath = directExtension == null ? outputBasePath + ".mkv" : outputBasePath + directExtension;
+            if (directExtension == null)
+            {
                 var remuxPsi = CreateProcess("ffmpeg");
                 AddArguments(remuxPsi,
                     "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
@@ -408,7 +293,7 @@ public sealed class PassiveVodBackfillService : BackgroundService
                 {
                     DeleteIfExists(downloadPath);
                     DeleteIfExists(remuxPath);
-                    return DownloadResult.AbortedForLiveRecording;
+                    return DownloadOutcome.Aborted;
                 }
                 if (remuxResult.ExitCode != 0 || !File.Exists(remuxPath))
                 {
@@ -416,52 +301,52 @@ public sealed class PassiveVodBackfillService : BackgroundService
                         video.Id, TrimLog(remuxResult.StandardError));
                     DeleteIfExists(downloadPath);
                     DeleteIfExists(remuxPath);
-                    continue;
+                    return DownloadOutcome.Failed;
                 }
 
-                var media = await ProbeMediaAsync(remuxPath, ct);
-                if (!IsDesiredMedia(media, remuxPath))
-                {
-                    _logger.LogWarning(
-                        "VOD {VideoId} did not verify as a 720p AV1/H.264 Matroska file after the {Codec} attempt.",
-                        video.Id, codec);
-                    DeleteIfExists(downloadPath);
-                    DeleteIfExists(remuxPath);
-                    continue;
-                }
-
-                if (_recordingService.HasActiveLiveRecording)
-                {
-                    DeleteIfExists(downloadPath);
-                    DeleteIfExists(remuxPath);
-                    return DownloadResult.AbortedForLiveRecording;
-                }
-
-                File.Move(remuxPath, outputPath, overwrite: true);
-                DeleteIfExists(downloadPath);
-                return DownloadResult.Completed;
+                candidatePath = remuxPath;
             }
-            catch (OperationCanceledException)
+
+            if (_recordingService.HasActiveLiveRecording)
             {
                 DeleteIfExists(downloadPath);
                 DeleteIfExists(remuxPath);
-                throw;
+                return DownloadOutcome.Aborted;
             }
-            catch (PriorityLiveRecordingException)
+
+            if (File.Exists(finalPath))
             {
+                _logger.LogWarning("Refusing to overwrite an existing passive VOD file: {Path}", finalPath);
                 DeleteIfExists(downloadPath);
                 DeleteIfExists(remuxPath);
-                return DownloadResult.AbortedForLiveRecording;
+                return DownloadOutcome.Failed;
             }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Unable to download or finalize VOD {VideoId} using {Codec}.", video.Id, codec);
-                DeleteIfExists(downloadPath);
-                DeleteIfExists(remuxPath);
-            }
+
+            File.Move(candidatePath, finalPath);
+            DeleteIfExists(downloadPath);
+            DeleteIfExists(remuxPath);
+            return new DownloadOutcome(DownloadStatus.Completed, finalPath);
+        }
+        catch (OperationCanceledException)
+        {
+            DeleteIfExists(downloadPath);
+            DeleteIfExists(remuxPath);
+            throw;
+        }
+        catch (PriorityLiveRecordingException)
+        {
+            DeleteIfExists(downloadPath);
+            DeleteIfExists(remuxPath);
+            return DownloadOutcome.Aborted;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Unable to download or finalize VOD {VideoId}.", video.Id);
+            DeleteIfExists(downloadPath);
+            DeleteIfExists(remuxPath);
         }
 
-        return DownloadResult.Failed;
+        return DownloadOutcome.Failed;
     }
 
     private async Task<ProcessResult?> RunProcessAsync(ProcessStartInfo psi, CancellationToken ct)
@@ -516,13 +401,13 @@ public sealed class PassiveVodBackfillService : BackgroundService
         await process.WaitForExitAsync(CancellationToken.None);
     }
 
-    private async Task<MediaInfo?> ProbeMediaAsync(string path, CancellationToken ct)
+    private async Task<ContainerInfo?> ProbeContainerAsync(string path, CancellationToken ct)
     {
         if (!File.Exists(path))
             return null;
 
         var psi = CreateProcess("ffprobe");
-        AddArguments(psi, "-v", "error", "-show_format", "-show_streams", "-of", "json", path);
+        AddArguments(psi, "-v", "error", "-show_format", "-of", "json", path);
         var result = await RunProcessAsync(psi, ct);
         if (result == null)
         {
@@ -540,17 +425,13 @@ public sealed class PassiveVodBackfillService : BackgroundService
         {
             using var document = JsonDocument.Parse(result.StandardOutput);
             var root = document.RootElement;
-            var formatName = root.GetProperty("format").GetProperty("format_name").GetString() ?? string.Empty;
-            var video = root.GetProperty("streams").EnumerateArray()
-                .FirstOrDefault(stream =>
-                    stream.TryGetProperty("codec_type", out var codecType) &&
-                    codecType.GetString() == "video");
-            if (video.ValueKind == JsonValueKind.Undefined ||
-                !video.TryGetProperty("codec_name", out var codecNameElement) ||
-                !video.TryGetProperty("height", out var heightElement))
-                return null;
-
-            return new MediaInfo(formatName, codecNameElement.GetString() ?? string.Empty, heightElement.GetInt32());
+            var format = root.GetProperty("format");
+            var formatName = format.GetProperty("format_name").GetString() ?? string.Empty;
+            var majorBrand = string.Empty;
+            if (format.TryGetProperty("tags", out var tags) &&
+                tags.TryGetProperty("major_brand", out var majorBrandElement))
+                majorBrand = majorBrandElement.GetString() ?? string.Empty;
+            return new ContainerInfo(formatName, majorBrand);
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or KeyNotFoundException or FormatException)
         {
@@ -559,24 +440,52 @@ public sealed class PassiveVodBackfillService : BackgroundService
         }
     }
 
-    internal static bool IsDesiredMedia(MediaInfo? media, string path) =>
-        Path.GetExtension(path).Equals(".mkv", StringComparison.OrdinalIgnoreCase) &&
-        HasDesiredMediaProperties(media);
+    internal static string? GetDirectContainerExtension(ContainerInfo? media)
+    {
+        if (media == null)
+            return null;
 
-    internal static bool HasDesiredMediaProperties(MediaInfo? media) =>
-        media != null &&
-        media.FormatName.Split(',').Contains("matroska", StringComparer.OrdinalIgnoreCase) &&
-        media.Height == 720 &&
-        PreferredCodecs.Contains(media.VideoCodec, StringComparer.OrdinalIgnoreCase);
+        var formats = media.FormatName.Split(',');
+        if (formats.Contains("matroska", StringComparer.OrdinalIgnoreCase))
+            return ".mkv";
+        if (formats.Contains("webm", StringComparer.OrdinalIgnoreCase))
+            return ".webm";
+        if (formats.Contains("mpegts", StringComparer.OrdinalIgnoreCase))
+            return ".ts";
+        if (formats.Contains("avi", StringComparer.OrdinalIgnoreCase))
+            return ".avi";
+        if (formats.Contains("flv", StringComparer.OrdinalIgnoreCase))
+            return ".flv";
+        if (formats.Contains("mpeg", StringComparer.OrdinalIgnoreCase) ||
+            formats.Contains("mpegvideo", StringComparer.OrdinalIgnoreCase))
+            return ".mpg";
+        if (formats.Contains("asf", StringComparer.OrdinalIgnoreCase))
+            return ".asf";
+        if (formats.Contains("ogg", StringComparer.OrdinalIgnoreCase))
+            return ".ogv";
 
-    private string GetOutputPath(PassiveRecordEntry entry, TwitchVideo video)
+        if (formats.Contains("mp4", StringComparer.OrdinalIgnoreCase))
+        {
+            var brand = media.MajorBrand.Trim();
+            if (brand.StartsWith("qt", StringComparison.OrdinalIgnoreCase))
+                return null;
+            return ".mp4";
+        }
+
+        if (formats.Contains("mov", StringComparer.OrdinalIgnoreCase))
+            return null;
+
+        return null;
+    }
+
+    private string GetOutputBasePath(PassiveRecordEntry entry, TwitchVideo video)
     {
         var streamerDirectory = GetStreamerDirectory(entry);
         var channelName = SanitizeFilename(entry.Name, 60);
         var title = SanitizeFilename(video.Title, 100);
         var videoId = SanitizeFilename(video.Id, 32);
         var timestamp = video.CreatedAt.ToLocalTime().ToString("yyyy-MM-dd_HH-mm");
-        return Path.Combine(streamerDirectory, $"{channelName} - {timestamp} - {title} [{videoId}].mkv");
+        return Path.Combine(streamerDirectory, $"{channelName} - {timestamp} - {title} [{videoId}]");
     }
 
     private string GetStreamerDirectory(PassiveRecordEntry entry)
@@ -594,6 +503,9 @@ public sealed class PassiveVodBackfillService : BackgroundService
 
     private static string? GetVideoIdFromFilename(string path)
     {
+        if (path.EndsWith(".download", StringComparison.OrdinalIgnoreCase))
+            return null;
+
         var name = Path.GetFileNameWithoutExtension(path);
         var openBracket = name.LastIndexOf('[');
         if (openBracket < 0 || !name.EndsWith(']'))
@@ -603,8 +515,10 @@ public sealed class PassiveVodBackfillService : BackgroundService
         return string.IsNullOrWhiteSpace(id) ? null : id;
     }
 
-    private static bool PathsMatch(string first, string second) =>
-        Path.GetFullPath(first).Equals(Path.GetFullPath(second), StringComparison.OrdinalIgnoreCase);
+    private static List<string> FindFilesForVideo(string directory, string videoId) =>
+        Directory.EnumerateFiles(directory)
+            .Where(path => string.Equals(GetVideoIdFromFilename(path), videoId, StringComparison.Ordinal))
+            .ToList();
 
     internal static string SanitizeFilename(string value, int maxLength)
     {
@@ -705,27 +619,19 @@ public sealed class PassiveVodBackfillService : BackgroundService
             : null;
     }
 
-    private bool ParseBooleanSetting(string settingName, bool defaultValue)
-    {
-        var value = Environment.GetEnvironmentVariable(settingName);
-        if (string.IsNullOrWhiteSpace(value))
-            return defaultValue;
-
-        if (bool.TryParse(value, out var parsed))
-            return parsed;
-
-        _logger.LogWarning("Invalid {Setting} value '{Value}'. Using {Default}.", settingName, value, defaultValue);
-        return defaultValue;
-    }
-
-    private enum DownloadResult
+    private enum DownloadStatus
     {
         Completed,
         Failed,
-        AbortedForLiveRecording
+        Aborted
     }
 
-    internal sealed record MediaInfo(string FormatName, string VideoCodec, int Height);
+    private sealed record DownloadOutcome(DownloadStatus Status, string OutputPath = "")
+    {
+        public static DownloadOutcome Failed => new(DownloadStatus.Failed);
+        public static DownloadOutcome Aborted => new(DownloadStatus.Aborted);
+    }
+    internal sealed record ContainerInfo(string FormatName, string MajorBrand = "");
     private sealed record ProcessResult(int ExitCode, string StandardOutput, string StandardError);
     private sealed class PriorityLiveRecordingException : Exception
     {
