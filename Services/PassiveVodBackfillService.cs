@@ -258,8 +258,11 @@ public sealed class PassiveVodBackfillService : BackgroundService
             if (downloadResult.ExitCode != 0 || !File.Exists(downloadPath))
             {
                 _logger.LogWarning(
-                    "Streamlink failed for VOD {VideoId} (exit code {ExitCode}): {Error}",
-                    video.Id, downloadResult.ExitCode, TrimLog(downloadResult.StandardError));
+                    "Streamlink failed for VOD {VideoId} (exit code {ExitCode}). stdout: {StandardOutput}; stderr: {StandardError}",
+                    video.Id,
+                    downloadResult.ExitCode,
+                    FormatProcessOutput(downloadResult.StandardOutput),
+                    FormatProcessOutput(downloadResult.StandardError));
                 DeleteIfExists(downloadPath);
                 return DownloadOutcome.Failed;
             }
@@ -567,8 +570,20 @@ public sealed class PassiveVodBackfillService : BackgroundService
             File.Delete(path);
     }
 
+    private static string FormatProcessOutput(string value)
+    {
+        const int maxLength = 4000;
+        if (string.IsNullOrWhiteSpace(value))
+            return "(empty)";
+
+        var trimmed = value.Trim();
+        return trimmed.Length <= maxLength
+            ? trimmed
+            : trimmed[..maxLength] + "… [truncated]";
+    }
+
     private static string TrimLog(string value) =>
-        value.Length <= 1000 ? value : value[..1000];
+        value.Length <= 1000 ? value : value[..1000] + "… [truncated]";
 
     private string ResolveRecordingPath()
     {
