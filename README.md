@@ -230,3 +230,4 @@ This project is heavily inspired by and based on the excellent work of **twitch2
 - License: MIT
 
 We have extended the original concept with `.NET 10`, `yt-dlp` stability improvements, and enhanced recording capabilities.
+ 
